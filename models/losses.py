@@ -22,7 +22,9 @@ def log_stablemax(x, dim=-1):
 
 
 def stablemax_cross_entropy(logits, labels, ignore_index: int = -100, valid_mask=None):
-    logprobs = log_stablemax(logits.to(torch.float64), dim=-1)
+    # MPS has no float64 support; fall back to float32 there (CUDA/CPU keep float64 for stability).
+    high_precision_dtype = torch.float32 if logits.device.type == "mps" else torch.float64
+    logprobs = log_stablemax(logits.to(high_precision_dtype), dim=-1)
 
     if valid_mask is None:
         valid_mask = (labels != ignore_index)

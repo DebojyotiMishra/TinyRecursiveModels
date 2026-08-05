@@ -17,12 +17,13 @@ import coolname
 import hydra
 import pydantic
 from omegaconf import DictConfig
-from adam_atan2 import AdamATan2
 
 from puzzle_dataset import PuzzleDataset, PuzzleDatasetConfig, PuzzleDatasetMetadata
 from utils.functions import load_model_class, get_model_source_path
 from models.sparse_embedding import CastedSparseEmbeddingSignSGD_Distributed
 from models.ema import EMAHelper
+
+DEVICE = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
 
 
 class LossConfig(pydantic.BaseModel):
@@ -107,7 +108,7 @@ def create_dataloader(config: PretrainConfig, split: str, rank: int, world_size:
         batch_size=None,
         num_workers=1,
         prefetch_factor=8,
-        pin_memory=True,
+        pin_memory=(DEVICE == "cuda"),
         persistent_workers=True
     )
     return dataloader, dataset.metadata
@@ -127,7 +128,9 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
     model_cls = load_model_class(config.arch.name)
     loss_head_cls = load_model_class(config.arch.loss.name)
 
-    with torch.device("cuda"):
+    checkpoint = load_checkpoint(config) if rank == 0 else None
+
+    with torch.device(DEVICE):
         model: nn.Module = model_cls(model_cfg)
         print(model)
         model = loss_head_cls(model, **config.arch.loss.__pydantic_extra__)  # type: ignore
@@ -135,8 +138,8 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
             model = torch.compile(model)  # type: ignore
 
         # Load checkpoint
-        if rank == 0:
-            load_checkpoint(model, config)
+        if rank == 0 and checkpoint is not None:
+            apply_model_checkpoint(model, checkpoint)
 
         # Broadcast parameters from rank 0
         if world_size > 1:
@@ -147,7 +150,7 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
     # Optimizers and lr
     if config.arch.puzzle_emb_ndim == 0:
         optimizers = [
-            AdamATan2(
+            torch.optim.AdamW(
                 model.parameters(),
                 lr=0,  # Needs to be set by scheduler
                 weight_decay=config.weight_decay,
@@ -177,7 +180,7 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
                 weight_decay=config.puzzle_emb_weight_decay,
                 world_size=world_size
             ),
-            AdamATan2(
+            torch.optim.AdamW(
                 model.parameters(),
                 lr=0,  # Needs to be set by scheduler
                 weight_decay=config.weight_decay,
@@ -189,7 +192,12 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
             config.lr
         ]
 
-    return model, optimizers, optimizer_lrs
+    if checkpoint is not None and "optimizers" in checkpoint:
+        print("Restoring optimizer state from checkpoint")
+        for opt, opt_state in zip(optimizers, checkpoint["optimizers"]):
+            opt.load_state_dict(opt_state)
+
+    return model, optimizers, optimizer_lrs, checkpoint
 
 def mix_weights_direct(device, alpha, net, nets):
     sd = []
@@ -219,10 +227,10 @@ def init_train_state(config: PretrainConfig, train_metadata: PuzzleDatasetMetada
     total_steps = int(config.epochs * train_metadata.total_groups * train_metadata.mean_puzzle_examples / config.global_batch_size)
 
     # Model
-    model, optimizers, optimizer_lrs = create_model(config, train_metadata, rank=rank, world_size=world_size)
+    model, optimizers, optimizer_lrs, checkpoint = create_model(config, train_metadata, rank=rank, world_size=world_size)
 
-    return TrainState(
-        step=0,
+    train_state = TrainState(
+        step=checkpoint["step"] if checkpoint is not None and "step" in checkpoint else 0,
         total_steps=total_steps,
 
         model=model,
@@ -230,36 +238,48 @@ def init_train_state(config: PretrainConfig, train_metadata: PuzzleDatasetMetada
         optimizer_lrs=optimizer_lrs,
         carry=None
     )
+    resumed_ema_state = checkpoint.get("ema") if checkpoint is not None else None
+    return train_state, resumed_ema_state
 
 
-def save_train_state(config: PretrainConfig, train_state: TrainState):
-    # FIXME: Only saved model.
+def save_train_state(config: PretrainConfig, train_state: TrainState, ema_helper=None):
+    # Saves model + optimizer + step (+ EMA shadow) so a later session can resume mid-schedule.
     if config.checkpoint_path is None:
         return
 
     os.makedirs(config.checkpoint_path, exist_ok=True)
-    torch.save(train_state.model.state_dict(), os.path.join(config.checkpoint_path, f"step_{train_state.step}"))
+    checkpoint = {
+        "model": train_state.model.state_dict(),
+        "optimizers": [opt.state_dict() for opt in train_state.optimizers],
+        "step": train_state.step,
+    }
+    if ema_helper is not None:
+        checkpoint["ema"] = ema_helper.state_dict()
+    torch.save(checkpoint, os.path.join(config.checkpoint_path, f"step_{train_state.step}"))
 
 
-def load_checkpoint(model: nn.Module, config: PretrainConfig):
-    if config.load_checkpoint is not None:
-        print(f"Loading checkpoint {config.load_checkpoint}")
+def load_checkpoint(config: PretrainConfig) -> Optional[dict]:
+    if config.load_checkpoint is None:
+        return None
+    print(f"Loading checkpoint {config.load_checkpoint}")
+    return torch.load(config.load_checkpoint, map_location=DEVICE)
 
-        # Load state dict
-        state_dict = torch.load(config.load_checkpoint, map_location="cuda")
 
-        # Resize and reset puzzle emb if needed
-        puzzle_emb_name = "_orig_mod.model.inner.puzzle_emb.weights"
-        expected_shape: torch.Size = model.model.puzzle_emb.weights.shape  # type: ignore
-        if puzzle_emb_name in state_dict:
-            puzzle_emb = state_dict[puzzle_emb_name]
-            if puzzle_emb.shape != expected_shape:
-                print(f"Resetting puzzle embedding as shape is different. Found {puzzle_emb.shape}, Expected {expected_shape}")
-                # Re-initialize using mean
-                state_dict[puzzle_emb_name] = (
-                    torch.mean(puzzle_emb, dim=0, keepdim=True).expand(expected_shape).contiguous()
-                )
-        model.load_state_dict(state_dict, assign=True)
+def apply_model_checkpoint(model: nn.Module, checkpoint: dict):
+    state_dict = checkpoint["model"]
+
+    # Resize and reset puzzle emb if needed
+    puzzle_emb_name = "_orig_mod.model.inner.puzzle_emb.weights"
+    expected_shape: torch.Size = model.model.puzzle_emb.weights.shape  # type: ignore
+    if puzzle_emb_name in state_dict:
+        puzzle_emb = state_dict[puzzle_emb_name]
+        if puzzle_emb.shape != expected_shape:
+            print(f"Resetting puzzle embedding as shape is different. Found {puzzle_emb.shape}, Expected {expected_shape}")
+            # Re-initialize using mean
+            state_dict[puzzle_emb_name] = (
+                torch.mean(puzzle_emb, dim=0, keepdim=True).expand(expected_shape).contiguous()
+            )
+    model.load_state_dict(state_dict, assign=True)
 
 
 def compute_lr(base_lr: float, config: PretrainConfig, train_state: TrainState):
@@ -292,11 +312,11 @@ def train_batch(config: PretrainConfig, train_state: TrainState, batch: Any, glo
         return
 
     # To device
-    batch = {k: v.cuda() for k, v in batch.items()}
+    batch = {k: v.to(DEVICE) for k, v in batch.items()}
 
     # Init carry if it is None
     if train_state.carry is None:
-        with torch.device("cuda"):
+        with torch.device(DEVICE):
             train_state.carry = train_state.model.initial_carry(batch)  # type: ignore
 
     # Forward
@@ -377,8 +397,8 @@ def evaluate(
                 print(f"Processing batch {processed_batches}: {set_name}")
             
             # To device
-            batch = {k: v.cuda() for k, v in batch.items()}
-            with torch.device("cuda"):
+            batch = {k: v.to(DEVICE) for k, v in batch.items()}
+            with torch.device(DEVICE):
                 carry = train_state.model.initial_carry(batch)  # type: ignore
 
             # Forward
@@ -414,7 +434,7 @@ def evaluate(
                     sorted(metrics.keys())
                 )  # Sort keys to guarantee all processes use the same order.
                 metric_values = torch.zeros(
-                    (len(set_ids), len(metrics.values())), dtype=torch.float32, device="cuda"
+                    (len(set_ids), len(metrics.values())), dtype=torch.float32, device=DEVICE
                 )
 
             metric_values[set_id] += torch.stack([metrics[k] for k in metric_keys])
@@ -580,13 +600,13 @@ def launch(hydra_config: DictConfig):
         evaluators = []
 
     # Train state
-    train_state = init_train_state(config, train_metadata, rank=RANK, world_size=WORLD_SIZE)
+    train_state, resumed_ema_state = init_train_state(config, train_metadata, rank=RANK, world_size=WORLD_SIZE)
 
     # Progress bar and logger
     progress_bar = None
     ema_helper = None
     if RANK == 0:
-        progress_bar = tqdm.tqdm(total=train_state.total_steps)
+        progress_bar = tqdm.tqdm(total=train_state.total_steps, initial=train_state.step)
         wandb.init(project=config.project_name, name=config.run_name, config=config.model_dump(), settings=wandb.Settings(_disable_stats=True))  # type: ignore
         wandb.log({"num_params": sum(x.numel() for x in train_state.model.parameters())}, step=0)
         save_code_and_config(config)
@@ -594,6 +614,9 @@ def launch(hydra_config: DictConfig):
         print('Setup EMA')
         ema_helper = EMAHelper(mu=config.ema_rate)
         ema_helper.register(train_state.model)
+        if resumed_ema_state is not None:
+            print('Restoring EMA state from checkpoint')
+            ema_helper.load_state_dict(resumed_ema_state)
 
     # Training Loop
     for _iter_id in range(total_iters):
@@ -639,7 +662,7 @@ def launch(hydra_config: DictConfig):
             if RANK == 0:
                 print("SAVE CHECKPOINT")
             if RANK == 0 and (config.checkpoint_every_eval or (_iter_id == total_iters - 1)):
-                save_train_state(config, train_state_eval)
+                save_train_state(config, train_state, ema_helper)
 
             if config.ema:
                 del train_state_eval
