@@ -128,7 +128,10 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
     model_cls = load_model_class(config.arch.name)
     loss_head_cls = load_model_class(config.arch.loss.name)
 
-    checkpoint = load_checkpoint(config) if rank == 0 else None
+    # Every rank needs the checkpoint: model weights are broadcast from rank 0
+    # below, but step and optimizer state are not, and both are used per-rank
+    # (the LR schedule is computed from the local step).
+    checkpoint = load_checkpoint(config)
 
     with torch.device(DEVICE):
         model: nn.Module = model_cls(model_cfg)
