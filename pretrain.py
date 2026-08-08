@@ -266,7 +266,9 @@ def load_checkpoint(config: PretrainConfig) -> Optional[dict]:
 
 
 def apply_model_checkpoint(model: nn.Module, checkpoint: dict):
-    state_dict = checkpoint["model"]
+    # Checkpoints written before resumable checkpointing was added are a bare
+    # state_dict; newer ones wrap it under "model" alongside optimizer/step/EMA.
+    state_dict = checkpoint["model"] if "model" in checkpoint else checkpoint
 
     # Resize and reset puzzle emb if needed
     puzzle_emb_name = "_orig_mod.model.inner.puzzle_emb.weights"
